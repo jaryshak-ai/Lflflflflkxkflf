@@ -1,0 +1,1727 @@
+name: Build Morph
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Write project files
+        run: |
+          mkdir -p Morph/src/main/java/eclips/morph Morph/src/main/resources Morph/lib
+          cat > Morph/pom.xml <<'EOF_POM'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+            <modelVersion>4.0.0</modelVersion>
+
+            <groupId>eclips</groupId>
+            <artifactId>morph</artifactId>
+            <version>1.1.0</version>
+            <packaging>jar</packaging>
+
+            <properties>
+              <maven.compiler.source>17</maven.compiler.source>
+              <maven.compiler.target>17</maven.compiler.target>
+              <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+            </properties>
+
+            <repositories>
+              <repository>
+                <id>lanink-repo</id>
+                <url>https://repo.lanink.cn/repository/maven-public/</url>
+              </repository>
+            </repositories>
+
+            <dependencies>
+              <dependency>
+                <groupId>cn.nukkit</groupId>
+                <artifactId>Nukkit</artifactId>
+                <version>MOT-SNAPSHOT</version>
+                <scope>provided</scope>
+              </dependency>
+              <!-- Положи свой TpCoins jar в lib/TpCoins.jar -->
+              <dependency>
+                <groupId>tpcoins</groupId>
+                <artifactId>TpCoins</artifactId>
+                <version>1.0.0</version>
+                <scope>system</scope>
+                <systemPath>${project.basedir}/lib/TpCoins.jar</systemPath>
+              </dependency>
+            </dependencies>
+
+            <build>
+              <finalName>Morph</finalName>
+              <plugins>
+                <plugin>
+                  <groupId>org.apache.maven.plugins</groupId>
+                  <artifactId>maven-compiler-plugin</artifactId>
+                  <version>3.11.0</version>
+                  <configuration>
+                    <release>17</release>
+                    <encoding>UTF-8</encoding>
+                  </configuration>
+                </plugin>
+              </plugins>
+            </build>
+          </project>
+          EOF_POM
+          cat > Morph/src/main/resources/plugin.yml <<'EOF_PLUGIN'
+          name: Morph
+          main: eclips.morph.MorphPlugin
+          version: 1.1.0
+          api: ["1.0.0"]
+          author: Eclips
+          description: Morph into mobs - paid menu (/morp) via TpCoins
+          depend: [TpCoins]
+          commands:
+            morp:
+              description: Купить превращение в моба (3000 монет за минуту)
+              usage: /morp
+              permission: morph.use
+            morpmenu:
+              description: Админское бесплатное меню превращений
+              usage: /morpmenu
+              permission: morph.admin
+              aliases: [morphmenu]
+          permissions:
+            morph.use:
+              description: Access to /morp
+              default: true
+            morph.admin:
+              description: Access to /morpmenu (free morph)
+              default: op
+          EOF_PLUGIN
+          cat > Morph/src/main/java/eclips/morph/MorphPlugin.java <<'EOF_JAVA'
+          package eclips.morph;
+
+          import cn.nukkit.AdventureSettings;
+          import cn.nukkit.Player;
+          import cn.nukkit.Server;
+          import cn.nukkit.command.Command;
+          import cn.nukkit.command.CommandSender;
+          import cn.nukkit.entity.Entity;
+          import cn.nukkit.entity.EntityLiving;
+          import cn.nukkit.event.EventHandler;
+          import cn.nukkit.event.Listener;
+          import cn.nukkit.event.entity.EntityDamageByEntityEvent;
+          import cn.nukkit.event.entity.EntityDamageEvent;
+          import cn.nukkit.event.inventory.InventoryTransactionEvent;
+          import cn.nukkit.event.player.PlayerCommandPreprocessEvent;
+          import cn.nukkit.event.player.PlayerDeathEvent;
+          import cn.nukkit.event.player.PlayerFormRespondedEvent;
+          import cn.nukkit.event.player.PlayerInteractEvent;
+          import cn.nukkit.event.player.PlayerJoinEvent;
+          import cn.nukkit.event.player.PlayerQuitEvent;
+          import cn.nukkit.event.player.PlayerToggleSneakEvent;
+          import cn.nukkit.form.element.Element;
+          import cn.nukkit.form.element.ElementButton;
+          import cn.nukkit.form.element.ElementLabel;
+          import cn.nukkit.form.element.ElementSlider;
+          import cn.nukkit.form.response.FormResponseCustom;
+          import cn.nukkit.form.response.FormResponseSimple;
+          import cn.nukkit.form.window.FormWindowCustom;
+          import cn.nukkit.form.window.FormWindowSimple;
+          import cn.nukkit.inventory.Inventory;
+          import cn.nukkit.inventory.PlayerInventory;
+          import cn.nukkit.inventory.transaction.action.InventoryAction;
+          import cn.nukkit.inventory.transaction.action.SlotChangeAction;
+          import cn.nukkit.item.Item;
+          import cn.nukkit.level.Level;
+          import cn.nukkit.level.particle.HugeExplodeSeedParticle;
+          import cn.nukkit.math.Vector3;
+          import cn.nukkit.network.protocol.PlaySoundPacket;
+          import cn.nukkit.plugin.Plugin;
+          import cn.nukkit.plugin.PluginBase;
+          import cn.nukkit.potion.Effect;
+          import tpcoins.TpCoins;
+          import tpcoins.economy.EconomyManager;
+          import tpcoins.util.Players;
+
+          import com.google.gson.Gson;
+          import com.google.gson.reflect.TypeToken;
+
+          import java.io.File;
+          import java.lang.reflect.Method;
+          import java.lang.reflect.Type;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.nio.file.StandardCopyOption;
+          import java.util.ArrayDeque;
+          import java.util.ArrayList;
+          import java.util.Collection;
+          import java.util.HashMap;
+          import java.util.HashSet;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Map;
+          import java.util.Set;
+          import java.util.UUID;
+
+          /**
+           * Morph 1.1.0 - превращение в мобов.
+           *
+           * /morp      - платное меню (для всех): 3000 монет за минуту, от 1 до 60 минут.
+           * /morpmenu  - бесплатное админское меню (morph.admin), без таймера.
+           *
+           * Деньги берутся из TpCoins (EconomyManager).
+           */
+          public class MorphPlugin extends PluginBase implements Listener {
+
+              // ===== Настройки (меняются здесь и пересборкой) =====
+              private static final int PRICE_PER_MINUTE = 3000;
+              private static final int MIN_MINUTES = 1;
+              private static final int MAX_MINUTES = 60;
+              private static final int HIT_LIMIT = 3;              // больше 3 ударов по игрокам...
+              private static final long HIT_WINDOW_MS = 30_000L;   // ...за 30 секунд -> превращение снимается
+              private static final long FREE_END = Long.MAX_VALUE; // бесплатные (админские) сессии без таймера
+
+              private static final String TAG = "EclipsMorphDouble";
+              private static final String PREFIX = "§6[Morph] §r";
+
+              // Цвета для кнопок формы: тёмные, чтобы читались на сером фоне
+              private static final String C_NAME = "§l§0";
+              private static final String C_PRICE = "§0";
+
+              // ===== Типы мобов =====
+              enum MobType {
+                  CREEPER("Creeper", "Крипер",
+                          "Shift: через 1,5 сек взрыв (урон рядом). После взрыва превращение снимается, монеты не возвращаются.",
+                          new int[][]{}, false, 1.45f),
+                  ENDERMAN("Enderman", "Эндермен",
+                          "Shift: телепорт вперёд до 10 блоков (перезарядка 3 сек).",
+                          new int[][]{{1, 0}}, true, 2.55f),
+                  PHANTOM("Phantom", "Фантом",
+                          "Полёт. Если ударишь кого-то - превращение снимается.",
+                          new int[][]{}, true, 0.6f),
+                  RABBIT("Rabbit", "Кролик",
+                          "Высокие прыжки и скорость.",
+                          new int[][]{{8, 2}, {1, 0}}, true, 0.5f),
+                  CAT("Cat", "Кот",
+                          "Скорость. Shift: мяу и присесть.",
+                          new int[][]{{1, 0}, {8, 0}}, true, 0.57f),
+                  WOLF("Wolf", "Волк",
+                          "Скорость. Shift: гав и присесть.",
+                          new int[][]{{1, 0}}, false, 0.68f),
+                  CHICKEN("Chicken", "Курица",
+                          "Без урона от падения. Shift: снести яйцо (раз в 10 сек).",
+                          new int[][]{}, true, 0.6f),
+                  COW("Cow", "Корова",
+                          "Небольшая защита. Shift: му.",
+                          new int[][]{{11, 0}}, false, 1.3f),
+                  WARDEN("Warden", "Варден",
+                          "Защита, но медленнее. Shift: звуковой удар по цели перед тобой (перезарядка 8 сек).",
+                          new int[][]{{11, 1}, {2, 0}}, false, 2.6f);
+
+                  final String entityName;
+                  final String title;
+                  final String info;
+                  final int[][] effects; // {id эффекта, усиление}
+                  final boolean noFall;
+                  final float eye;   // высота глаз моба (камера игрока будет на этом уровне)
+                  final float scale; // масштаб игрока: глаза игрока = 1.62 * scale
+
+                  MobType(String entityName, String title, String info, int[][] effects, boolean noFall, float eye) {
+                      this.entityName = entityName;
+                      this.title = title;
+                      this.info = info;
+                      this.effects = effects;
+                      this.noFall = noFall;
+                      this.eye = eye;
+                      this.scale = eye / 1.62f;
+                  }
+              }
+
+              // ===== Сессия превращения =====
+              static class Session {
+                  final Player player;
+                  MobType type;
+                  long endTime;
+                  boolean free;
+                  Entity dbl;
+
+                  boolean hadAllowFlight;
+                  float hadScale = 1f;
+                  boolean hadInvisible;
+                  boolean hadNameVisible = true;
+                  boolean hadNameAlways;
+                  final Set<Integer> preexisting = new HashSet<>();
+
+                  long readyAt;
+                  int fuseTicks;
+                  boolean exploding;
+                  final ArrayDeque<Long> hits = new ArrayDeque<>();
+
+                  Session(Player player, MobType type, long endTime, boolean free) {
+                      this.player = player;
+                      this.type = type;
+                      this.endTime = endTime;
+                      this.free = free;
+                  }
+              }
+
+              private final Map<UUID, Session> sessions = new HashMap<>();
+              private final Map<Long, Session> byDouble = new HashMap<>();
+              private final Map<UUID, Integer> menuIds = new HashMap<>();
+              private final Map<UUID, Boolean> menuFree = new HashMap<>();
+              private final Map<UUID, Integer> buyIds = new HashMap<>();
+              private final Map<UUID, MobType> picked = new HashMap<>();
+              private final Map<UUID, String> pendingNotice = new HashMap<>();
+
+              // Сохранённые превращения (переживают рестарт/падение сервера)
+              static class Saved {
+                  String type;
+                  long remaining; // мс до конца (время стоит, пока игрока нет в игре)
+                  boolean free;
+              }
+
+              private static class RestoreTask {
+                  final Player player;
+                  int ticks;
+
+                  RestoreTask(Player player, int ticks) {
+                      this.player = player;
+                      this.ticks = ticks;
+                  }
+              }
+
+              private final Map<UUID, Saved> stored = new HashMap<>();
+              private final List<RestoreTask> restoreQueue = new ArrayList<>();
+              private File saveFile;
+              private final Gson gson = new Gson();
+              private static final Type SAVE_TYPE = new TypeToken<Map<String, Saved>>() {
+              }.getType();
+              private int tickCounter;
+
+              // ===== Жизненный цикл =====
+              @Override
+              public void onEnable() {
+                  getDataFolder().mkdirs();
+                  saveFile = new File(getDataFolder(), "sessions.json");
+                  getServer().getPluginManager().registerEvents(this, this);
+                  cleanLeftovers();
+                  loadStored();
+                  getServer().getScheduler().scheduleRepeatingTask(this, this::tick, 1);
+                  // /reload при игроках онлайн: сразу вернуть им превращения
+                  for (Player p : getServer().getOnlinePlayers().values()) {
+                      tryRestore(p);
+                  }
+                  getLogger().info("Morph 1.1.0 включён. Цена: " + PRICE_PER_MINUTE + " монет/мин. Сохранённых превращений: " + stored.size());
+              }
+
+              @Override
+              public void onDisable() {
+                  // Рестарт/выключение: превращения НЕ снимаются и деньги НЕ возвращаются - сохраняем на диск.
+                  for (Session s : new ArrayList<>(sessions.values())) {
+                      try {
+                          suspend(s);
+                      } catch (Throwable t) {
+                          getLogger().warning("Не удалось сохранить превращение: " + t);
+                      }
+                  }
+                  saveStored();
+              }
+
+              // ===== Сохранение / восстановление =====
+              private void loadStored() {
+                  stored.clear();
+                  try {
+                      if (saveFile.exists()) {
+                          String json = new String(Files.readAllBytes(saveFile.toPath()), StandardCharsets.UTF_8);
+                          Map<String, Saved> m = gson.fromJson(json, SAVE_TYPE);
+                          if (m != null) {
+                              for (Map.Entry<String, Saved> en : m.entrySet()) {
+                                  try {
+                                      if (en.getValue() != null && en.getValue().type != null) {
+                                          stored.put(UUID.fromString(en.getKey()), en.getValue());
+                                      }
+                                  } catch (IllegalArgumentException ignored) {
+                                  }
+                              }
+                          }
+                      }
+                  } catch (Throwable t) {
+                      getLogger().warning("Не удалось прочитать sessions.json: " + t);
+                  }
+              }
+
+              private Saved toSaved(Session s) {
+                  Saved sv = new Saved();
+                  sv.type = s.type.name();
+                  sv.free = s.free;
+                  sv.remaining = s.free ? 0 : Math.max(0, s.endTime - System.currentTimeMillis());
+                  return sv;
+              }
+
+              private synchronized void saveStored() {
+                  if (saveFile == null) return;
+                  try {
+                      Map<String, Saved> all = new LinkedHashMap<>();
+                      for (Map.Entry<UUID, Saved> en : stored.entrySet()) all.put(en.getKey().toString(), en.getValue());
+                      for (Map.Entry<UUID, Session> en : sessions.entrySet()) all.put(en.getKey().toString(), toSaved(en.getValue()));
+                      File tmp = new File(saveFile.getParentFile(), "sessions.json.tmp");
+                      Files.write(tmp.toPath(), gson.toJson(all, SAVE_TYPE).getBytes(StandardCharsets.UTF_8));
+                      Files.move(tmp.toPath(), saveFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                  } catch (Throwable t) {
+                      getLogger().warning("Не удалось сохранить sessions.json: " + t);
+                  }
+              }
+
+              /** Убирает превращение из игры, но запоминает его (без возврата денег). */
+              private void suspend(Session s) {
+                  UUID u = s.player.getUniqueId();
+                  if (!sessions.remove(u, s)) return;
+                  stored.put(u, toSaved(s));
+                  closeDouble(s);
+                  restore(s);
+              }
+
+              private void tryRestore(Player p) {
+                  UUID u = p.getUniqueId();
+                  Saved sv = stored.get(u);
+                  if (sv == null || sessions.containsKey(u) || !p.isOnline()) return;
+                  MobType t;
+                  try {
+                      t = MobType.valueOf(sv.type);
+                  } catch (IllegalArgumentException ex) {
+                      stored.remove(u);
+                      saveStored();
+                      return;
+                  }
+                  long now = System.currentTimeMillis();
+                  if (!sv.free && sv.remaining <= 0) {
+                      stored.remove(u);
+                      saveStored();
+                      return;
+                  }
+                  Session s = new Session(p, t, sv.free ? FREE_END : now + sv.remaining, sv.free);
+                  sessions.put(u, s);
+                  if (!apply(s)) {
+                      sessions.remove(u);
+                      restore(s);
+                      closeDouble(s);
+                      stored.remove(u);
+                      long back = sv.free ? 0 : (sv.remaining / 60_000L) * PRICE_PER_MINUTE;
+                      String extra = "";
+                      EconomyManager eco = economy();
+                      if (back > 0 && eco != null
+                              && eco.deposit(Players.norm(p.getName()), back, "Morph: возврат (моб недоступен)") == EconomyManager.Result.OK) {
+                          extra = " §aВозвращено: " + fmt(back) + " монет.";
+                      }
+                      p.sendMessage(PREFIX + "§cНе удалось восстановить превращение (" + t.title + ")." + extra);
+                      saveStored();
+                      return;
+                  }
+                  stored.remove(u);
+                  saveStored();
+                  p.sendMessage(PREFIX + "§aПревращение восстановлено: " + t.title
+                          + (s.free ? "" : ". Осталось: " + timeLeft(s)));
+              }
+
+              /** Игрок вышел с сервера. При рестарте/остановке превращение сохраняется, иначе снимается с возвратом. */
+              private void handleLeave(Session s) {
+                  UUID u = s.player.getUniqueId();
+                  if (!getServer().isRunning()) {
+                      suspend(s);
+                      saveStored();
+                      return;
+                  }
+                  long back = end(s, true, null);
+                  if (back > 0) {
+                      pendingNotice.put(u, PREFIX + "§eТы вышел из игры - превращение снято. §aВозвращено: " + fmt(back) + " монет.");
+                  } else if (back < 0) {
+                      pendingNotice.put(u, PREFIX + "§eТы вышел из игры - превращение снято. §cВозврат не прошёл - обратись к администратору.");
+                  } else {
+                      pendingNotice.put(u, PREFIX + "§eТы вышел из игры - превращение снято.");
+                  }
+              }
+
+              private void cleanLeftovers() {
+                  for (Level lv : getServer().getLevels().values()) {
+                      for (Entity e : lv.getEntities()) {
+                          if (e.namedTag != null && e.namedTag.getBoolean(TAG)) {
+                              e.close();
+                          }
+                      }
+                  }
+              }
+
+              // ===== Команды =====
+              @Override
+              public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+                  String n = cmd.getName();
+                  if (!(sender instanceof Player)) {
+                      sender.sendMessage("§cЭта команда только для игроков.");
+                      return true;
+                  }
+                  Player p = (Player) sender;
+                  if (n.equalsIgnoreCase("morp")) {
+                      openMenu(p, false);
+                      return true;
+                  }
+                  if (n.equalsIgnoreCase("morpmenu")) {
+                      if (!(p.isOp() || p.hasPermission("morph.admin"))) {
+                          p.sendMessage(PREFIX + "§cНет доступа.");
+                          return true;
+                      }
+                      openMenu(p, true);
+                      return true;
+                  }
+                  return false;
+              }
+
+              // ===== Меню =====
+              private String btn(MobType t, boolean free) {
+                  String price = free ? "бесплатно" : "Цена: " + fmt(PRICE_PER_MINUTE) + " монет/мин";
+                  return C_NAME + t.title + "§r\n" + C_PRICE + price;
+              }
+
+              private void openMenu(Player p, boolean free) {
+                  UUID u = p.getUniqueId();
+                  Session s = sessions.get(u);
+
+                  StringBuilder content = new StringBuilder();
+                  if (!free) {
+                      long bal = economyBalance(p);
+                      content.append("Баланс: ").append(fmt(bal)).append(" монет\n");
+                      content.append("Выбери моба. От ").append(MIN_MINUTES).append(" до ").append(MAX_MINUTES)
+                              .append(" минут за покупку.");
+                  } else {
+                      content.append("Админское меню: превращение без оплаты и без таймера.");
+                  }
+                  if (s != null) {
+                      content.append("\nСейчас: ").append(s.type.title);
+                      if (!s.free) content.append(", осталось ").append(timeLeft(s));
+                  }
+
+                  FormWindowSimple f = new FormWindowSimple(C_NAME + "Превращение", content.toString());
+                  for (MobType t : MobType.values()) {
+                      f.addButton(new ElementButton(btn(t, free)));
+                  }
+                  if (s != null) {
+                      String extra = "";
+                      if (!s.free) {
+                          long back = refundAmount(s);
+                          if (back > 0) extra = "\n" + C_PRICE + "Вернуть: " + fmt(back) + " монет";
+                      }
+                      f.addButton(new ElementButton(C_NAME + "Снять превращение§r" + extra));
+                  }
+                  int id = p.showFormWindow(f);
+                  menuIds.put(u, id);
+                  menuFree.put(u, free);
+              }
+
+              private void openBuy(Player p, MobType t) {
+                  UUID u = p.getUniqueId();
+                  List<Element> els = new ArrayList<>();
+                  els.add(new ElementLabel(t.info + "\n\nЦена: " + fmt(PRICE_PER_MINUTE) + " монет за минуту.\n"
+                          + "Баланс: " + fmt(economyBalance(p)) + " монет."
+                          + (sessions.containsKey(u) ? "\nУ тебя уже есть превращение - время будет добавлено." : "")));
+                  els.add(new ElementSlider("Минут (" + MIN_MINUTES + "-" + MAX_MINUTES + ")",
+                          MIN_MINUTES, MAX_MINUTES, 1, MIN_MINUTES));
+                  FormWindowCustom f = new FormWindowCustom(C_NAME + t.title, els);
+                  int id = p.showFormWindow(f);
+                  buyIds.put(u, id);
+                  picked.put(u, t);
+              }
+
+              @EventHandler
+              public void onForm(PlayerFormRespondedEvent e) {
+                  Player p = e.getPlayer();
+                  UUID u = p.getUniqueId();
+
+                  Integer mid = menuIds.get(u);
+                  if (mid != null && mid == e.getFormID()) {
+                      menuIds.remove(u);
+                      boolean free = Boolean.TRUE.equals(menuFree.remove(u));
+                      if (e.wasClosed() || !(e.getResponse() instanceof FormResponseSimple)) return;
+                      int idx = ((FormResponseSimple) e.getResponse()).getClickedButtonId();
+                      MobType[] all = MobType.values();
+                      if (idx >= all.length) {
+                          Session s = sessions.get(u);
+                          if (s != null) end(s, !s.free, PREFIX + "§eПревращение снято.");
+                          return;
+                      }
+                      MobType t = all[idx];
+                      if (free) {
+                          if (!p.isOp() && !p.hasPermission("morph.admin")) return;
+                          if (!startOrSwitch(p, t, 0, true)) {
+                              p.sendMessage(PREFIX + "§cМоб " + t.title + " недоступен на этом сервере.");
+                          } else {
+                              p.sendMessage(PREFIX + "§aТы превратился: " + t.title);
+                          }
+                          return;
+                      }
+                      openBuy(p, t);
+                      return;
+                  }
+
+                  Integer bid = buyIds.get(u);
+                  if (bid != null && bid == e.getFormID()) {
+                      buyIds.remove(u);
+                      MobType t = picked.remove(u);
+                      if (e.wasClosed() || t == null || !(e.getResponse() instanceof FormResponseCustom)) return;
+                      FormResponseCustom r = (FormResponseCustom) e.getResponse();
+                      int minutes = Math.round(r.getSliderResponse(1));
+                      minutes = Math.max(MIN_MINUTES, Math.min(MAX_MINUTES, minutes));
+                      purchase(p, t, minutes);
+                  }
+              }
+
+              // ===== Покупка =====
+              private void purchase(Player p, MobType t, int minutes) {
+                  EconomyManager eco = economy();
+                  if (eco == null) {
+                      p.sendMessage(PREFIX + "§cЭкономика (TpCoins) недоступна.");
+                      return;
+                  }
+                  String key = Players.norm(p.getName());
+                  eco.ensureAccount(p);
+                  long cost = (long) PRICE_PER_MINUTE * minutes;
+
+                  EconomyManager.Result r = eco.withdraw(key, cost, "Morph: " + t.title + " " + minutes + " мин");
+                  if (r != EconomyManager.Result.OK) {
+                      if (r == EconomyManager.Result.NOT_ENOUGH) {
+                          p.sendMessage(PREFIX + "§cНе хватает монет. Нужно " + fmt(cost) + ", у тебя " + fmt(eco.getBalance(key)) + ".");
+                      } else {
+                          p.sendMessage(PREFIX + "§cОплата не прошла (" + r + ").");
+                      }
+                      return;
+                  }
+
+                  if (!startOrSwitch(p, t, minutes * 60_000L, false)) {
+                      eco.deposit(key, cost, "Morph: возврат (моб недоступен)");
+                      p.sendMessage(PREFIX + "§cМоб " + t.title + " недоступен на этом сервере. Монеты возвращены.");
+                      return;
+                  }
+                  Session s = sessions.get(p.getUniqueId());
+                  p.sendMessage(PREFIX + "§aТы превратился: " + t.title + ". Списано " + fmt(cost)
+                          + " монет. Осталось времени: " + (s != null ? timeLeft(s) : "?"));
+              }
+
+              /** Запускает превращение, продлевает или меняет моба. false - не удалось создать моба. */
+              private boolean startOrSwitch(Player p, MobType t, long addMs, boolean free) {
+                  UUID u = p.getUniqueId();
+                  long now = System.currentTimeMillis();
+                  Session s = sessions.get(u);
+
+                  if (s == null) {
+                      s = new Session(p, t, free ? FREE_END : now + addMs, free);
+                      sessions.put(u, s);
+                      if (!apply(s)) {
+                          sessions.remove(u);
+                          restore(s);
+                          closeDouble(s);
+                          return false;
+                      }
+                      saveStored();
+                      return true;
+                  }
+
+                  long prevEnd = s.endTime;
+                  boolean prevFree = s.free;
+                  if (free) {
+                      s.free = true;
+                      s.endTime = FREE_END;
+                  } else {
+                      long base = s.free ? now : s.endTime;
+                      s.free = false;
+                      s.endTime = base + addMs;
+                  }
+                  if (s.type != t) {
+                      restore(s);
+                      closeDouble(s);
+                      s.type = t;
+                      s.fuseTicks = 0;
+                      if (!apply(s)) {
+                          s.endTime = prevEnd;
+                          s.free = prevFree;
+                          end(s, !prevFree, PREFIX + "§cМоб " + t.title + " недоступен, превращение снято.");
+                          return false;
+                      }
+                  }
+                  saveStored();
+                  return true;
+              }
+
+              // ===== Применение / снятие состояния =====
+              private boolean apply(Session s) {
+                  Player p = s.player;
+                  MobType t = s.type;
+                  if (!createDouble(s)) return false;
+
+                  s.hadAllowFlight = p.getAllowFlight();
+                  s.hadScale = p.getScale();
+                  s.hadInvisible = p.getDataFlag(Entity.DATA_FLAGS, Entity.DATA_FLAG_INVISIBLE);
+                  s.hadNameVisible = p.isNameTagVisible();
+                  s.hadNameAlways = p.isNameTagAlwaysVisible();
+                  s.preexisting.clear();
+                  for (int[] ef : t.effects) {
+                      if (p.hasEffect(ef[0])) s.preexisting.add(ef[0]);
+                  }
+
+                  stripArmor(p, true);
+                  p.setScale(t.scale);
+                  p.setDataFlag(Entity.DATA_FLAGS, Entity.DATA_FLAG_INVISIBLE, true);
+                  p.setNameTagVisible(false);
+                  p.setNameTagAlwaysVisible(false);
+                  if (t == MobType.PHANTOM) p.setAllowFlight(true);
+                  applyEffects(s);
+                  return true;
+              }
+
+              private void restore(Session s) {
+                  Player p = s.player;
+                  try {
+                      p.setScale(s.hadScale);
+                      p.setDataFlag(Entity.DATA_FLAGS, Entity.DATA_FLAG_INVISIBLE, s.hadInvisible);
+                      p.setNameTagVisible(s.hadNameVisible);
+                      p.setNameTagAlwaysVisible(s.hadNameAlways);
+                      if (s.type == MobType.PHANTOM) {
+                          if (!s.hadAllowFlight) {
+                              p.getAdventureSettings().set(AdventureSettings.Type.FLYING, false);
+                          }
+                          p.setAllowFlight(s.hadAllowFlight);
+                          p.getAdventureSettings().update();
+                      }
+                      for (int[] ef : s.type.effects) {
+                          if (!s.preexisting.contains(ef[0])) p.removeEffect(ef[0]);
+                      }
+                  } catch (Throwable t) {
+                      getLogger().warning("restore: " + t);
+                  }
+              }
+
+              private void applyEffects(Session s) {
+                  for (int[] ef : s.type.effects) {
+                      Effect e = Effect.getEffect(ef[0]);
+                      if (e == null) continue;
+                      s.player.addEffect(e.setDuration(100).setAmplifier(ef[1]).setVisible(false));
+                  }
+              }
+
+              // ===== Двойник (видимый моб) =====
+              private boolean createDouble(Session s) {
+                  closeDouble(s);
+                  Player p = s.player;
+                  Entity e;
+                  try {
+                      e = Entity.createEntity(s.type.entityName, p.getLocation());
+                  } catch (Throwable ex) {
+                      getLogger().warning("Не удалось создать " + s.type.entityName + ": " + ex);
+                      e = null;
+                  }
+                  if (e == null) return false;
+                  e.namedTag.putBoolean(TAG, true);
+                  callBool(e, "setMovement", false);
+                  callBool(e, "setFriendly", true);
+                  callBool(e, "setCanBeSavedWithChunk", false);
+                  e.spawnToAll();
+                  s.dbl = e;
+                  byDouble.put(e.getId(), s);
+                  return true;
+              }
+
+              private void closeDouble(Session s) {
+                  if (s.dbl != null) {
+                      byDouble.remove(s.dbl.getId());
+                      try {
+                          s.dbl.close();
+                      } catch (Throwable ignored) {
+                      }
+                      s.dbl = null;
+                  }
+              }
+
+              private void syncDouble(Session s) {
+                  Player p = s.player;
+                  Entity d = s.dbl;
+                  if (d == null || d.isClosed() || d.getLevel() != p.getLevel()) {
+                      if (!createDouble(s)) return;
+                      d = s.dbl;
+                  }
+                  d.setPositionAndRotation(new Vector3(p.x, p.y, p.z), p.yaw, p.pitch);
+                  call(d, "updateMovement");
+                  if (d.getViewers().containsValue(p)) {
+                      d.despawnFrom(p); // сам игрок не видит своего двойника
+                  }
+              }
+
+              // ===== Тик =====
+              private void tick() {
+                  tickCounter++;
+                  if (!restoreQueue.isEmpty()) {
+                      for (RestoreTask rt : new ArrayList<>(restoreQueue)) {
+                          if (--rt.ticks <= 0) {
+                              restoreQueue.remove(rt);
+                              tryRestore(rt.player);
+                          }
+                      }
+                  }
+                  if (sessions.isEmpty()) return;
+                  if (tickCounter % 600 == 0) saveStored(); // раз в 30 сек: защита от падения сервера
+                  long now = System.currentTimeMillis();
+                  for (Session s : new ArrayList<>(sessions.values())) {
+                      Player p = s.player;
+                      if (!p.isOnline()) {
+                          handleLeave(s);
+                          continue;
+                      }
+                      if (!p.isAlive()) continue;
+                      if (now >= s.endTime) {
+                          end(s, false, PREFIX + "§eВремя превращения закончилось.");
+                          continue;
+                      }
+                      if (s.fuseTicks > 0 && --s.fuseTicks == 0) {
+                          explode(s);
+                          continue;
+                      }
+                      syncDouble(s);
+                      stripArmor(p, true);
+                      if (s.type.noFall) p.resetFallDistance();
+                      if (tickCounter % 20 == 0) applyEffects(s);
+                      if (tickCounter % 10 == 0) {
+                          p.sendPopup("§e" + s.type.title + " §7| §f" + (s.free ? "∞" : timeLeft(s)));
+                      }
+                  }
+              }
+
+              // ===== Способности (Shift) =====
+              @EventHandler
+              public void onSneak(PlayerToggleSneakEvent e) {
+                  Session s = sessions.get(e.getPlayer().getUniqueId());
+                  if (s == null || s.dbl == null) return;
+                  boolean sneaking = e.isSneaking();
+                  if (s.type == MobType.CAT || s.type == MobType.WOLF) {
+                      s.dbl.setDataFlag(Entity.DATA_FLAGS, Entity.DATA_FLAG_SITTING, sneaking);
+                  }
+                  if (sneaking) ability(s);
+              }
+
+              private boolean ready(Session s) {
+                  long now = System.currentTimeMillis();
+                  if (now < s.readyAt) {
+                      s.player.sendPopup("§cПерезарядка: " + ((s.readyAt - now + 999) / 1000) + " сек");
+                      return false;
+                  }
+                  return true;
+              }
+
+              private void cool(Session s, long ms) {
+                  s.readyAt = System.currentTimeMillis() + ms;
+              }
+
+              private void ability(Session s) {
+                  Player p = s.player;
+                  switch (s.type) {
+                      case CREEPER:
+                          if (s.fuseTicks > 0 || !ready(s)) return;
+                          s.fuseTicks = 30;
+                          s.dbl.setDataFlag(Entity.DATA_FLAGS, Entity.DATA_FLAG_IGNITED, true);
+                          sound(p, "random.fuse");
+                          break;
+                      case ENDERMAN:
+                          if (ready(s) && blink(s)) cool(s, 3000);
+                          break;
+                      case CAT:
+                          if (!ready(s)) return;
+                          sound(p, "mob.cat.meow");
+                          cool(s, 2000);
+                          break;
+                      case WOLF:
+                          if (!ready(s)) return;
+                          sound(p, "mob.wolf.bark");
+                          cool(s, 2000);
+                          break;
+                      case CHICKEN:
+                          if (!ready(s)) return;
+                          sound(p, "mob.chicken.plop");
+                          p.getLevel().dropItem(p, Item.get(344, 0, 1)); // яйцо
+                          cool(s, 10_000);
+                          break;
+                      case COW:
+                          if (!ready(s)) return;
+                          sound(p, "mob.cow.say");
+                          cool(s, 2000);
+                          break;
+                      case WARDEN:
+                          if (ready(s) && sonicBoom(s)) cool(s, 8000);
+                          break;
+                      default:
+                          break;
+                  }
+              }
+
+              private boolean blink(Session s) {
+                  Player p = s.player;
+                  Level lv = p.getLevel();
+                  Vector3 dir = p.getDirectionVector();
+                  int best = 0;
+                  for (int d = 1; d <= 10; d++) {
+                      int bx = (int) Math.floor(p.x + dir.x * d);
+                      int by = (int) Math.floor(p.y + dir.y * d);
+                      int bz = (int) Math.floor(p.z + dir.z * d);
+                      if (by < 1 || by > 250) break;
+                      if (lv.getBlock(new Vector3(bx, by, bz)).isSolid()
+                              || lv.getBlock(new Vector3(bx, by + 1, bz)).isSolid()) break;
+                      best = d;
+                  }
+                  if (best < 2) {
+                      p.sendPopup("§cСлишком близко препятствие");
+                      return false;
+                  }
+                  sound(p, "mob.endermen.portal");
+                  p.teleport(new Vector3(p.x + dir.x * best, p.y + dir.y * best, p.z + dir.z * best));
+                  sound(p, "mob.endermen.portal");
+                  return true;
+              }
+
+              private boolean sonicBoom(Session s) {
+                  Player p = s.player;
+                  Vector3 dir = p.getDirectionVector();
+                  Entity best = null;
+                  double bestD = Double.MAX_VALUE;
+                  for (Entity t : p.getLevel().getNearbyEntities(p.getBoundingBox().grow(15, 15, 15), p)) {
+                      if (!(t instanceof EntityLiving) || byDouble.containsKey(t.getId())) continue;
+                      double dx = t.x - p.x;
+                      double dy = (t.y + t.getHeight() / 2) - (p.y + p.getEyeHeight());
+                      double dz = t.z - p.z;
+                      double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                      if (dist > 15 || dist < 0.5) continue;
+                      double dot = (dx * dir.x + dy * dir.y + dz * dir.z) / dist;
+                      if (dot < 0.93) continue;
+                      if (dist < bestD) {
+                          bestD = dist;
+                          best = t;
+                      }
+                  }
+                  if (best == null) {
+                      p.sendPopup("§cНет цели перед тобой");
+                      return false;
+                  }
+                  sound(p, "mob.warden.sonic_boom");
+                  best.attack(new EntityDamageByEntityEvent(p, best, EntityDamageEvent.DamageCause.CUSTOM, 10f));
+                  return true;
+              }
+
+              private void explode(Session s) {
+                  Player p = s.player;
+                  s.exploding = true; // урон от собственного взрыва не считается ударами
+                  p.getLevel().addParticle(new HugeExplodeSeedParticle(p));
+                  sound(p, "random.explode");
+                  for (Entity t : p.getLevel().getNearbyEntities(p.getBoundingBox().grow(4, 4, 4), p)) {
+                      if (!(t instanceof EntityLiving) || byDouble.containsKey(t.getId())) continue;
+                      double d = t.distance(p);
+                      if (d > 4) continue;
+                      float dmg = (float) Math.max(2.0, 12.0 * (1.0 - d / 4.0));
+                      t.attack(new EntityDamageByEntityEvent(p, t, EntityDamageEvent.DamageCause.ENTITY_EXPLOSION, dmg));
+                  }
+                  end(s, false, PREFIX + "§cБУМ! Превращение снято, монеты не возвращены.");
+              }
+
+              // ===== Урон / PvP =====
+              @EventHandler(ignoreCancelled = true)
+              public void onDamage(EntityDamageEvent ev) {
+                  Entity victim = ev.getEntity();
+
+                  // удар по двойнику: отменяем и передаём урон игроку
+                  Session ds = byDouble.get(victim.getId());
+                  if (ds != null) {
+                      ev.setCancelled(true);
+                      if (ev instanceof EntityDamageByEntityEvent) {
+                          Entity dmg = ((EntityDamageByEntityEvent) ev).getDamager();
+                          if (dmg != null && dmg.getId() != ds.player.getId() && ds.player.isAlive()) {
+                              ds.player.attack(new EntityDamageByEntityEvent(dmg, ds.player, ev.getCause(), ev.getDamage()));
+                          }
+                      }
+                      return;
+                  }
+
+                  if (victim instanceof Player) {
+                      Session vs = sessions.get(((Player) victim).getUniqueId());
+                      if (vs != null && vs.type.noFall && ev.getCause() == EntityDamageEvent.DamageCause.FALL) {
+                          ev.setCancelled(true);
+                          return;
+                      }
+                      // если ударили тебя - ничего не происходит
+                  }
+
+                  if (ev instanceof EntityDamageByEntityEvent) {
+                      Entity damager = ((EntityDamageByEntityEvent) ev).getDamager();
+                      if (damager instanceof Player && damager != victim) {
+                          Session as = sessions.get(((Player) damager).getUniqueId());
+                          if (as != null && !as.exploding) onAttack(as, victim);
+                      }
+                  }
+              }
+
+              private void onAttack(Session s, Entity victim) {
+                  if (s.type == MobType.PHANTOM) {
+                      end(s, true, PREFIX + "§eФантом атаковал - превращение снято.");
+                      return;
+                  }
+                  if (victim instanceof Player) {
+                      long now = System.currentTimeMillis();
+                      s.hits.addLast(now);
+                      while (!s.hits.isEmpty() && now - s.hits.peekFirst() > HIT_WINDOW_MS) s.hits.pollFirst();
+                      if (s.hits.size() > HIT_LIMIT) {
+                          end(s, true, PREFIX + "§eСлишком много ударов в PvP - превращение снято.");
+                      }
+                  }
+              }
+
+              @EventHandler
+              public void onDeath(PlayerDeathEvent e) {
+                  Session s = sessions.get(e.getEntity().getUniqueId());
+                  if (s != null) end(s, false, PREFIX + "§cТы умер в превращении - монеты не возвращены.");
+              }
+
+              @EventHandler
+              public void onQuit(PlayerQuitEvent e) {
+                  UUID u = e.getPlayer().getUniqueId();
+                  menuIds.remove(u);
+                  menuFree.remove(u);
+                  buyIds.remove(u);
+                  picked.remove(u);
+                  Session s = sessions.get(u);
+                  if (s != null) handleLeave(s);
+                  restoreQueue.removeIf(r -> r.player.getUniqueId().equals(u));
+              }
+
+              @EventHandler
+              public void onJoin(PlayerJoinEvent e) {
+                  String msg = pendingNotice.remove(e.getPlayer().getUniqueId());
+                  if (msg != null) e.getPlayer().sendMessage(msg);
+                  if (stored.containsKey(e.getPlayer().getUniqueId())) {
+                      restoreQueue.add(new RestoreTask(e.getPlayer(), 20)); // даём игроку прогрузиться
+                  }
+              }
+
+              /** В превращении нельзя вводить /duel. */
+              @EventHandler(ignoreCancelled = true)
+              public void onCommandPre(PlayerCommandPreprocessEvent e) {
+                  Player p = e.getPlayer();
+                  if (!sessions.containsKey(p.getUniqueId())) return;
+                  String m = e.getMessage();
+                  if (m == null || !m.startsWith("/")) return;
+                  String cmd = m.substring(1).trim().split("\\s+")[0].toLowerCase(Locale.ROOT);
+                  int colon = cmd.indexOf(':');
+                  if (colon >= 0) cmd = cmd.substring(colon + 1);
+                  if (cmd.equals("duel")) {
+                      e.setCancelled(true);
+                      p.sendMessage(PREFIX + "§cВ превращении нельзя использовать /duel.");
+                  }
+              }
+
+              // ===== Запрет брони =====
+              @EventHandler(ignoreCancelled = true)
+              public void onInteract(PlayerInteractEvent e) {
+                  Player p = e.getPlayer();
+                  if (!sessions.containsKey(p.getUniqueId())) return;
+                  PlayerInteractEvent.Action a = e.getAction();
+                  Item it = e.getItem();
+                  if ((a == PlayerInteractEvent.Action.RIGHT_CLICK_AIR || a == PlayerInteractEvent.Action.RIGHT_CLICK_BLOCK)
+                          && it != null && it.isArmor()) {
+                      e.setCancelled(true);
+                      p.sendPopup("§cВ превращении нельзя надевать броню");
+                  }
+              }
+
+              @EventHandler(ignoreCancelled = true)
+              public void onInventory(InventoryTransactionEvent e) {
+                  Player p = e.getTransaction().getSource();
+                  if (p == null || !sessions.containsKey(p.getUniqueId())) return;
+                  for (InventoryAction a : e.getTransaction().getActions()) {
+                      if (!(a instanceof SlotChangeAction)) continue;
+                      SlotChangeAction sa = (SlotChangeAction) a;
+                      Inventory inv = sa.getInventory();
+                      boolean armorSlot = inv.getClass().getSimpleName().toLowerCase(Locale.ROOT).contains("armor")
+                              || (inv instanceof PlayerInventory && sa.getSlot() >= 36);
+                      Item target = sa.getTargetItem();
+                      if (armorSlot && target != null && !target.isNull()) {
+                          e.setCancelled(true);
+                          p.sendPopup("§cВ превращении нельзя надевать броню");
+                          return;
+                      }
+                  }
+              }
+
+              /** Подстраховка: снимает любую надетую броню и возвращает в инвентарь. */
+              private void stripArmor(Player p, boolean notify) {
+                  PlayerInventory inv = p.getInventory();
+                  boolean any = false;
+                  for (int i = 0; i < 4; i++) {
+                      Item a = inv.getArmorItem(i);
+                      if (a == null || a.isNull()) continue;
+                      inv.setArmorItem(i, Item.get(0));
+                      if (inv.canAddItem(a)) {
+                          inv.addItem(a);
+                      } else {
+                          p.getLevel().dropItem(p, a);
+                      }
+                      any = true;
+                  }
+                  if (any && notify) p.sendMessage(PREFIX + "§eВ превращении броня недоступна - она возвращена в инвентарь.");
+              }
+
+              // ===== Завершение =====
+              /** @return возвращено монет (>0), 0 - ничего, -1 - возврат не прошёл. */
+              private long end(Session s, boolean refund, String msg) {
+                  if (!sessions.remove(s.player.getUniqueId(), s)) return 0;
+                  closeDouble(s);
+                  restore(s);
+
+                  long back = 0;
+                  if (refund && !s.free) {
+                      back = refundAmount(s);
+                      if (back > 0) {
+                          EconomyManager eco = economy();
+                          if (eco != null) {
+                              EconomyManager.Result r = eco.deposit(Players.norm(s.player.getName()), back, "Morph: возврат остатка");
+                              if (r != EconomyManager.Result.OK) {
+                                  getLogger().warning("Возврат " + back + " монет игроку " + s.player.getName() + " не прошёл: " + r);
+                                  back = -1;
+                              }
+                          } else {
+                              back = -1;
+                          }
+                      }
+                  }
+                  if (msg != null && s.player.isOnline()) {
+                      String extra = "";
+                      if (back > 0) extra = " §aВозвращено: " + fmt(back) + " монет.";
+                      else if (back < 0) extra = " §cВозврат не прошёл - обратись к администратору.";
+                      s.player.sendMessage(msg + extra);
+                  }
+                  saveStored();
+                  return back;
+              }
+
+              /** Возврат за целые оставшиеся минуты. */
+              private long refundAmount(Session s) {
+                  if (s.free) return 0;
+                  long remaining = s.endTime - System.currentTimeMillis();
+                  long mins = Math.max(0, remaining / 60_000L);
+                  return mins * PRICE_PER_MINUTE;
+              }
+
+              // ===== Утилиты =====
+              private EconomyManager economy() {
+                  Plugin pl = getServer().getPluginManager().getPlugin("TpCoins");
+                  if (pl instanceof TpCoins) return ((TpCoins) pl).getEconomy();
+                  return null;
+              }
+
+              private long economyBalance(Player p) {
+                  EconomyManager eco = economy();
+                  if (eco == null) return 0;
+                  eco.ensureAccount(p);
+                  return eco.getBalance(Players.norm(p.getName()));
+              }
+
+              private static String fmt(long n) {
+                  return String.format(Locale.US, "%,d", n).replace(',', ' ');
+              }
+
+              private static String timeLeft(Session s) {
+                  long sec = Math.max(0, (s.endTime - System.currentTimeMillis()) / 1000);
+                  return String.format("%d:%02d", sec / 60, sec % 60);
+              }
+
+              private void sound(Entity at, String name) {
+                  try {
+                      PlaySoundPacket pk = new PlaySoundPacket();
+                      pk.name = name;
+                      pk.x = (int) at.x;
+                      pk.y = (int) at.y;
+                      pk.z = (int) at.z;
+                      pk.volume = 1f;
+                      pk.pitch = 1f;
+                      int cx = ((int) Math.floor(at.x)) >> 4;
+                      int cz = ((int) Math.floor(at.z)) >> 4;
+                      Collection<Player> players = at.getLevel().getChunkPlayers(cx, cz).values();
+                      Server.broadcastPacket(players, pk);
+                  } catch (Throwable t) {
+                      getLogger().warning("sound " + name + ": " + t);
+                  }
+              }
+
+              private static void callBool(Object o, String name, boolean v) {
+                  for (Class<?> c = o.getClass(); c != null; c = c.getSuperclass()) {
+                      try {
+                          Method m = c.getDeclaredMethod(name, boolean.class);
+                          m.setAccessible(true);
+                          m.invoke(o, v);
+                          return;
+                      } catch (NoSuchMethodException ignored) {
+                      } catch (Throwable t) {
+                          return;
+                      }
+                  }
+              }
+
+              private static void call(Object o, String name) {
+                  for (Class<?> c = o.getClass(); c != null; c = c.getSuperclass()) {
+                      try {
+                          Method m = c.getDeclaredMethod(name);
+                          m.setAccessible(true);
+                          m.invoke(o);
+                          return;
+                      } catch (NoSuchMethodException ignored) {
+                      } catch (Throwable t) {
+                          return;
+                      }
+                  }
+              }
+          }
+          EOF_JAVA
+          base64 -d > Morph/lib/TpCoins.jar <<'EOF_B64'
+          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
+          AAAAAAAAAAAAABcAAAAAAAAAAAAQAO1BuAEAAE1FVEEtSU5GL21hdmVuL3RwY29pbnMvUEsBAhQD
+          CgAACAAANidrXQAAAAAAAAAAAAAAAB8AAAAAAAAAAAAQAO1B7QEAAE1FVEEtSU5GL21hdmVuL3Rw
+          Y29pbnMvVHBDb2lucy9QSwECFAMUAAAICAA0J2tdaC5QZHQFAADzDgAACgAAAAAAAAAAAAAApIEq
+          AgAAY29uZmlnLnltbFBLAQIUAxQAAAgIADQna1003FRDcQEAAKkDAAAKAAAAAAAAAAAAAACkgcYH
+          AABwbHVnaW4ueW1sUEsBAhQDFAAACAgANSdrXSj+081eAQAAdwIAACYAAAAAAAAAAAAAAKSBXwkA
+          AHRwY29pbnMvZWNvbm9teS9FY29ub215TWFuYWdlciQxLmNsYXNzUEsBAhQDFAAACAgANSdrXdyq
+          WxSlFAAANSsAACQAAAAAAAAAAAAAAKSBAQsAAHRwY29pbnMvZWNvbm9teS9FY29ub215TWFuYWdl
+          ci5jbGFzc1BLAQIUAxQAAAgIADUna10/QurFuQEAABsDAAAsAAAAAAAAAAAAAACkgegfAAB0cGNv
+          aW5zL2Vjb25vbXkvRWNvbm9teU1hbmFnZXIkQWNjb3VudC5jbGFzc1BLAQIUAxQAAAgIADUna11g
+          xGzRzAIAAIMFAAArAAAAAAAAAAAAAACkgeshAAB0cGNvaW5zL2Vjb25vbXkvRWNvbm9teU1hbmFn
+          ZXIkUmVzdWx0LmNsYXNzUEsBAhQDFAAACAgANSdrXVpZc8EHCQAAFBEAAB4AAAAAAAAAAAAAAKSB
+          ACUAAHRwY29pbnMvZWNvbm9teS9Nb25leUxvZy5jbGFzc1BLAQIUAxQAAAgIADUna10DtJ6ghQkA
+          AO8SAAAmAAAAAAAAAAAAAACkgUMuAAB0cGNvaW5zL3RlbGVwb3J0L1RlbGVwb3J0TWFuYWdlci5j
+          bGFzc1BLAQIUAxQAAAgIADUna11ymmXyTgIAANYEAAAZAAAAAAAAAAAAAACkgQw4AAB0cGNvaW5z
+          L2NvbW1hbmQvQ21kLmNsYXNzUEsBAhQDFAAACAgANSdrXXhhXwjPDQAA/hwAACYAAAAAAAAAAAAA
+          AKSBkToAAHRwY29pbnMvY29tbWFuZC9UZWxlcG9ydENvbW1hbmRzLmNsYXNzUEsBAhQDFAAACAgA
+          NSdrXa+gCBPLAAAADAEAACEAAAAAAAAAAAAAAKSBpEgAAHRwY29pbnMvY29tbWFuZC9DbWQkSGFu
+          ZGxlci5jbGFzc1BLAQIUAxQAAAgIADUna130l2E7Vw8AAGkiAAAlAAAAAAAAAAAAAACkga5JAAB0
+          cGNvaW5zL2NvbW1hbmQvRWNvbm9teUNvbW1hbmRzLmNsYXNzUEsBAhQDFAAACAgANSdrXY1BsHom
+          AgAAlwMAACcAAAAAAAAAAAAAAKSBSFkAAHRwY29pbnMvY29tbWFuZC9FY29ub215Q29tbWFuZHMk
+          MS5jbGFzc1BLAQIUAxQAAAgIADUna12P7ITs9QUAAC0LAAAaAAAAAAAAAAAAAACkgbNbAAB0cGNv
+          aW5zL3V0aWwvUGxheWVycy5jbGFzc1BLAQIUAxQAAAgIADUna12mRzkO8wIAALwFAAAbAAAAAAAA
+          AAAAAACkgeBhAAB0cGNvaW5zL3V0aWwvTWVzc2FnZXMuY2xhc3NQSwECFAMUAAAICAA1J2tdxTvd
+          LyAGAADPDQAAFQAAAAAAAAAAAAAApIEMZQAAdHBjb2lucy9UcENvaW5zLmNsYXNzUEsBAhQDFAAA
+          CAgA6CZrXRuDNWkoAgAALQYAACYAAAAAAAAAAAAAAKSBX2sAAE1FVEEtSU5GL21hdmVuL3RwY29p
+          bnMvVHBDb2lucy9wb20ueG1sUEsBAhQDFAAACAgANidrXTxojLouAAAAMQAAAC0AAAAAAAAAAAAA
+          AKSBy20AAE1FVEEtSU5GL21hdmVuL3RwY29pbnMvVHBDb2lucy9wb20ucHJvcGVydGllc1BLBQYA
+          AAAAHAAcAPIHAABEbgAAAAA=
+          EOF_B64
+
+      - name: Build
+        run: cd Morph && mvn -B clean package
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Morph
+          path: Morph/target/Morph.jar
